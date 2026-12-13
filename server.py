@@ -75,10 +75,17 @@ async def verify_mcp_secret(request: Request, call_next):
     if request.url.path.startswith("/mcp"):
         auth_header = request.headers.get("Authorization", "")
         custom_header = request.headers.get("X-MCP-Secret", "")
+        api_key_header = request.headers.get("X-API-Key", "")
         valid_bearer = f"Bearer {MCP_SECRET_TOKEN}"
-        if auth_header != valid_bearer and custom_header != MCP_SECRET_TOKEN:
+        if (
+            auth_header != valid_bearer
+            and auth_header != MCP_SECRET_TOKEN
+            and custom_header != MCP_SECRET_TOKEN
+            and api_key_header != MCP_SECRET_TOKEN
+        ):
             return Response(content="Unauthorized", status_code=401)
     return await call_next(request)
+
 
 
 @app.get("/health")
