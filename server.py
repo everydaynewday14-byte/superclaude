@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -13,8 +14,7 @@ from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-MCP_SECRET_TOKEN = os.environ["MCP_SECRET_TOKEN"]
-MCP_PATH_SECRET = os.environ.get("MCP_PATH_SECRET", "").strip()
+MCP_SECRET_TOKEN = os.environ["MCP_SECRET_TOKEN"].strip()
 STATE_FILE_ID = os.environ["STATE_FILE_ID"]
 LOG_FILE_ID = os.environ["LOG_FILE_ID"]
 SERVICE_ACCOUNT_INFO = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
@@ -41,6 +41,24 @@ DEFAULT_STATE_TEMPLATE = """# Project Hot State
 ## Active Blockers & Next Steps
 - Not yet populated.
 """
+
+_MCP_PATH_TOKEN_RE = re.compile(r"(/mcp/)[^/\s?\"']+")
+
+
+class _RedactMcpPathTokenFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        redacted = _MCP_PATH_TOKEN_RE.sub(r"\1<REDACTED>", msg)
+        if redacted != msg:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+for _logger_name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
+    _logger = logging.getLogger(_logger_name)
+    if not any(isinstance(f, _RedactMcpPathTokenFilter) for f in _logger.filters):
+        _logger.addFilter(_RedactMcpPathTokenFilter())
 
 
 def get_drive_service():
@@ -220,10 +238,17 @@ async def verify_mcp_secret(request: Request, call_next):
 
     # Secret-path route for clients that cannot attach custom auth headers (e.g., ChatGPT)
     if path.startswith("/mcp/"):
-        path_token = path.removeprefix("/mcp/")
-        if not (MCP_PATH_SECRET and _matches_secret(path_token, MCP_PATH_SECRET)):
+        remainder = path.removeprefix("/mcp/")
+        parts = remainder.split("/", 1)
+        path_token = parts[0]
+        subpath = f"/{parts[1]}" if len(parts) > 1 else ""
+
+        if not _matches_secret(path_token, MCP_SECRET_TOKEN):
             return Response(content="Unauthorized", status_code=401)
-        request.scope["path"] = "/mcp"
+
+        rewritten = f"/mcp{subpath}"
+        request.scope["path"] = rewritten
+        request.scope["raw_path"] = rewritten.encode("utf-8")
         return await call_next(request)
 
     # Standard header auth route (unchanged for Claude)
