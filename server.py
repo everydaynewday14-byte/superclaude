@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import secrets
 
 from fastapi import FastAPI, Request, Response
 from google.oauth2 import service_account
@@ -13,6 +14,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 MCP_SECRET_TOKEN = os.environ["MCP_SECRET_TOKEN"]
+MCP_PATH_SECRET = os.environ.get("MCP_PATH_SECRET", "").strip()
 STATE_FILE_ID = os.environ["STATE_FILE_ID"]
 LOG_FILE_ID = os.environ["LOG_FILE_ID"]
 SERVICE_ACCOUNT_INFO = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
@@ -85,13 +87,23 @@ def _replace_section(markdown_text: str, section_name: str, new_body: str) -> st
     )
 
 
+def _matches_secret(candidate: str, expected: str) -> bool:
+    if not candidate or not expected:
+        return False
+    return secrets.compare_digest(candidate, expected)
+
+
 mcp = FastMCP(
     "ProjectContextBridge",
     stateless_http=True,
     transport_security=TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=["superclaude.onrender.com", "localhost:*", "127.0.0.1:*"],
-        allowed_origins=["https://claude.ai", "https://superclaude.onrender.com"],
+        allowed_origins=[
+            "https://claude.ai",
+            "https://chatgpt.com",
+            "https://superclaude.onrender.com",
+        ],
     ),
 )
 
@@ -204,18 +216,30 @@ app = FastAPI(lifespan=lifespan)
 
 @app.middleware("http")
 async def verify_mcp_secret(request: Request, call_next):
-    if request.url.path.startswith("/mcp"):
+    path = request.url.path.rstrip("/") or "/"
+
+    # Secret-path route for clients that cannot attach custom auth headers (e.g., ChatGPT)
+    if path.startswith("/mcp/"):
+        path_token = path.removeprefix("/mcp/")
+        if not (MCP_PATH_SECRET and _matches_secret(path_token, MCP_PATH_SECRET)):
+            return Response(content="Unauthorized", status_code=401)
+        request.scope["path"] = "/mcp"
+        return await call_next(request)
+
+    # Standard header auth route (unchanged for Claude)
+    if path == "/mcp":
         auth_header = request.headers.get("Authorization", "")
         custom_header = request.headers.get("X-MCP-Secret", "")
         api_key_header = request.headers.get("X-API-Key", "")
         valid_bearer = f"Bearer {MCP_SECRET_TOKEN}"
-        if (
-            auth_header != valid_bearer
-            and auth_header != MCP_SECRET_TOKEN
-            and custom_header != MCP_SECRET_TOKEN
-            and api_key_header != MCP_SECRET_TOKEN
+        if not (
+            _matches_secret(auth_header, valid_bearer)
+            or _matches_secret(auth_header, MCP_SECRET_TOKEN)
+            or _matches_secret(custom_header, MCP_SECRET_TOKEN)
+            or _matches_secret(api_key_header, MCP_SECRET_TOKEN)
         ):
             return Response(content="Unauthorized", status_code=401)
+
     return await call_next(request)
 
 
