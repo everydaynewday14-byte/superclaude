@@ -27,31 +27,31 @@ VALID_SECTIONS = [
     "Active Blockers & Next Steps",
 ]
 
-DEFAULT_STATE_TEMPLATE = """# Project Hot State
+# Character limits per field
+MAX_NAME = 80
+MAX_CHANGES = 600
+MAX_NEXT = 300
+MAX_SECTION = 3000
 
-## Current Architecture & Stack
-- Not yet populated.
-
-## Active Module Status
-- Not yet populated.
-
-## Locked Decisions
-- Not yet populated.
-
-## Active Blockers & Next Steps
-- Not yet populated.
-"""
+DEFAULT_STATE_TEMPLATE = "# Project Hot State\n\n" + "\n\n".join(
+    f"## {name}\n- Not yet populated." for name in VALID_SECTIONS
+) + "\n"
 
 _MCP_PATH_TOKEN_RE = re.compile(r"(/mcp/)[^/\s?\"']+")
 
 
+def _redact(value):
+    if isinstance(value, str):
+        return _MCP_PATH_TOKEN_RE.sub(r"\1<REDACTED>", value)
+    return value
+
+
 class _RedactMcpPathTokenFilter(logging.Filter):
+    # Redacts in place: uvicorn's access formatter needs record.args intact.
     def filter(self, record: logging.LogRecord) -> bool:
-        msg = record.getMessage()
-        redacted = _MCP_PATH_TOKEN_RE.sub(r"\1<REDACTED>", msg)
-        if redacted != msg:
-            record.msg = redacted
-            record.args = ()
+        record.msg = _redact(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(_redact(a) for a in record.args)
         return True
 
 
@@ -87,28 +87,59 @@ def _write_drive_file(service, file_id: str, content: str) -> None:
     service.files().update(fileId=file_id, media_body=media).execute()
 
 
+def _one_line(field: str, value: str, limit: int) -> str:
+    text = " ".join(value.split())
+    if not text:
+        raise ValueError(f"{field} is empty.")
+    if len(text) > limit:
+        raise ValueError(f"{field} is {len(text)} characters; limit is {limit}. Shorten it.")
+    return text
+
+
+def _check_section(name: str, body: str) -> str:
+    if name not in VALID_SECTIONS:
+        raise ValueError(f"Invalid section '{name}'. Valid options: {VALID_SECTIONS}")
+    body = body.strip()
+    if not body:
+        raise ValueError(f"Content for '{name}' is empty.")
+    if len(body) > MAX_SECTION:
+        raise ValueError(
+            f"'{name}' is {len(body)} characters; limit is {MAX_SECTION}. Summarise it."
+        )
+    for line in body.splitlines():
+        if line.strip() and not line.lstrip().startswith("- "):
+            raise ValueError(f"'{name}' must contain only '- ' bullets, not raw text or JSON.")
+    return body
+
+
 def _replace_section(markdown_text: str, section_name: str, new_body: str) -> str:
     if not markdown_text.strip():
         markdown_text = DEFAULT_STATE_TEMPLATE
 
     # Match "## <section_name>" up to the next "## " or end of file
     pattern = re.compile(
-        rf"(^## {re.escape(section_name)}\s*\n)(.*?)(?=^## |\Z)",
+        rf"(^## {re.escape(section_name)}[ \t\r]*\n)(.*?)(?=^## |\Z)",
         flags=re.MULTILINE | re.DOTALL,
     )
-    replacement = rf"\1{new_body.strip()}\n\n"
     if pattern.search(markdown_text):
-        return pattern.sub(replacement, markdown_text, count=1).strip() + "\n"
-    return (
-        markdown_text.rstrip()
-        + f"\n\n## {section_name}\n{new_body.strip()}\n"
-    )
+        # A function replacement keeps backslashes in new_body literal
+        return pattern.sub(
+            lambda m: f"{m.group(1)}{new_body}\n\n", markdown_text, count=1
+        ).strip() + "\n"
+    return markdown_text.rstrip() + f"\n\n## {section_name}\n{new_body}\n"
+
+
+def _write_sections(service, sections: dict[str, str]) -> None:
+    state = _read_drive_file(service, STATE_FILE_ID)
+    for name, body in sections.items():
+        state = _replace_section(state, name, body)
+    _write_drive_file(service, STATE_FILE_ID, state)
 
 
 def _matches_secret(candidate: str, expected: str) -> bool:
     if not candidate or not expected:
         return False
-    return secrets.compare_digest(candidate, expected)
+    return secrets.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
 mcp = FastMCP(
@@ -147,6 +178,22 @@ def get_project_brief() -> str:
 
 
 @mcp.tool()
+def update_state(sections: dict[str, str]) -> str:
+    """Fix or tidy PROJECT_STATE.md WITHOUT adding a session log entry.
+
+    Args:
+        sections: Map of section name to its full replacement '- ' bullets. Several
+            sections can be updated at once. Names: 'Current Architecture & Stack',
+            'Active Module Status', 'Locked Decisions', 'Active Blockers & Next Steps'.
+    """
+    if not sections:
+        raise ValueError("No sections given.")
+    checked = {name: _check_section(name, body) for name, body in sections.items()}
+    _write_sections(get_drive_service(), checked)
+    return f"Updated {', '.join(checked)} in PROJECT_STATE.md. No log entry added."
+
+
+@mcp.tool()
 def commit_chat_endpoint(
     teammate: str,
     module: str,
@@ -155,44 +202,45 @@ def commit_chat_endpoint(
     state_section: str = "",
     updated_section_content: str = "",
 ) -> str:
-    """Append a structured 5-line session summary to SESSION_LOG.md and optionally update one section in PROJECT_STATE.md.
+    """Log the end of a work session: one 5-line entry in SESSION_LOG.md, optionally updating one PROJECT_STATE.md section.
+
+    Call once per session. To only tidy the state file, use update_state instead.
 
     Args:
-        teammate: Name or handle of the person finishing the chat.
+        teammate: The person's own name or handle, the same every time (not 'user').
         module: Area/component worked on (e.g., Auth, MCP Bridge, Frontend).
-        exact_changes: Concise summary of exact decisions, code, or outputs produced.
-        next_step: Immediate next action for whoever picks this up next.
+        exact_changes: What was decided or produced, at most 600 characters.
+        next_step: Immediate next action, at most 300 characters.
         state_section: Optional. Must be one of: 'Current Architecture & Stack', 'Active Module Status', 'Locked Decisions', 'Active Blockers & Next Steps'.
-        updated_section_content: Full replacement markdown bullets for the chosen state_section (keep concise, ~1500-2000 words total across the whole file).
+        updated_section_content: Full replacement '- ' bullets for state_section.
     """
+    # Validate everything before writing anything
+    teammate = _one_line("teammate", teammate, MAX_NAME)
+    module = _one_line("module", module, MAX_NAME)
+    exact_changes = _one_line("exact_changes", exact_changes, MAX_CHANGES)
+    next_step = _one_line("next_step", next_step, MAX_NEXT)
+
+    state_section = state_section.strip()
+    sections = {}
+    if state_section or updated_section_content.strip():
+        sections[state_section] = _check_section(state_section, updated_section_content)
+
     service = get_drive_service()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-
-    # 1. Append compact 5-line entry to Cold Archive (SESSION_LOG.md)
     log_entry = (
         f"Date: {today}\n"
-        f"Teammate: {teammate.strip()}\n"
-        f"Module: {module.strip()}\n"
-        f"Exact Changes/Outputs: {exact_changes.strip()}\n"
-        f"Next Step: {next_step.strip()}"
+        f"Teammate: {teammate}\n"
+        f"Module: {module}\n"
+        f"Exact Changes/Outputs: {exact_changes}\n"
+        f"Next Step: {next_step}"
     )
     current_log = _read_drive_file(service, LOG_FILE_ID).rstrip()
     new_log = f"{current_log}\n---\n{log_entry}\n" if current_log else f"{log_entry}\n"
     _write_drive_file(service, LOG_FILE_ID, new_log)
 
-    # 2. Update targeted section in Hot State (PROJECT_STATE.md) if provided
     state_msg = "No Hot State section modified."
-    if state_section.strip() and updated_section_content.strip():
-        if state_section not in VALID_SECTIONS:
-            return (
-                f"Logged session to SESSION_LOG.md, but skipped PROJECT_STATE.md update: "
-                f"invalid state_section '{state_section}'. Valid options: {VALID_SECTIONS}"
-            )
-        current_state = _read_drive_file(service, STATE_FILE_ID)
-        new_state = _replace_section(
-            current_state, state_section, updated_section_content
-        )
-        _write_drive_file(service, STATE_FILE_ID, new_state)
+    if sections:
+        _write_sections(service, sections)
         state_msg = f"Updated '{state_section}' in PROJECT_STATE.md."
 
     return f"Committed session for {teammate} ({module}) to SESSION_LOG.md. {state_msg}"
@@ -213,7 +261,7 @@ def search_history(query: str, max_results: int = 10) -> str:
     if not matches:
         return f"No past sessions matched '{query}'."
 
-    selected = matches[-max_results:]
+    selected = matches[-max(1, min(max_results, 50)):]
     return (
         f"Found {len(matches)} matching session(s) (showing latest {len(selected)}):\n\n"
         + "\n---\n".join(selected)
