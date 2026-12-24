@@ -1,12 +1,17 @@
+# Copyright 2026 everydaynewday
+# SPDX-License-Identifier: Apache-2.0
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import functools
 import io
 import json
 import logging
 import os
 import re
 import secrets
+import threading
 
+import anyio
 from fastapi import FastAPI, Request, Response
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -32,6 +37,9 @@ MAX_NAME = 80
 MAX_CHANGES = 600
 MAX_NEXT = 300
 MAX_SECTION = 3000
+
+# Render sets RENDER_EXTERNAL_HOSTNAME automatically; elsewhere set it yourself.
+PUBLIC_HOST = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
 
 DEFAULT_STATE_TEMPLATE = "# Project Hot State\n\n" + "\n\n".join(
     f"## {name}\n- Not yet populated." for name in VALID_SECTIONS
@@ -147,17 +155,36 @@ mcp = FastMCP(
     stateless_http=True,
     transport_security=TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
-        allowed_hosts=["superclaude.onrender.com", "localhost:*", "127.0.0.1:*"],
+        allowed_hosts=[PUBLIC_HOST, "localhost:*", "127.0.0.1:*"],
         allowed_origins=[
             "https://claude.ai",
             "https://chatgpt.com",
-            "https://superclaude.onrender.com",
+            f"https://{PUBLIC_HOST}",
         ],
     ),
 )
 
 
+# One Drive operation at a time, so read-modify-write cycles cannot overlap
+_DRIVE_LOCK = threading.Lock()
+
+
+def _in_thread(func):
+    """Run a blocking tool in a worker thread so the event loop stays responsive."""
+
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        def locked():
+            with _DRIVE_LOCK:
+                return func(*args, **kwargs)
+
+        return await anyio.to_thread.run_sync(locked)
+
+    return wrapper
+
+
 @mcp.tool()
+@_in_thread
 def get_project_brief() -> str:
     """Load PROJECT_STATE.md (Hot State) plus only the last 5 entries from SESSION_LOG.md."""
     service = get_drive_service()
@@ -178,6 +205,7 @@ def get_project_brief() -> str:
 
 
 @mcp.tool()
+@_in_thread
 def update_state(sections: dict[str, str]) -> str:
     """Fix or tidy PROJECT_STATE.md WITHOUT adding a session log entry.
 
@@ -194,6 +222,7 @@ def update_state(sections: dict[str, str]) -> str:
 
 
 @mcp.tool()
+@_in_thread
 def commit_chat_endpoint(
     teammate: str,
     module: str,
@@ -247,6 +276,7 @@ def commit_chat_endpoint(
 
 
 @mcp.tool()
+@_in_thread
 def search_history(query: str, max_results: int = 10) -> str:
     """Search SESSION_LOG.md by keyword or module on demand without loading the entire archive."""
     service = get_drive_service()
