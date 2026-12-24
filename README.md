@@ -2,7 +2,7 @@
 
 Shared project memory for AI chats. A small MCP server that keeps a current-state file and a session log in your own Google Drive, so a new chat can pick up where the last one stopped.
 
-Created by **[YOUR NAME]**.
+Created by **everydaynewday**.
 
 ## Tools
 
