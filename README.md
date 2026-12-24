@@ -62,9 +62,21 @@ On another host, also set `RENDER_EXTERNAL_HOSTNAME` to your public hostname (no
 ### 7. Try it
 Ask: "Get my project brief." At the end of a session, say: "Commit this session under the name ..."
 
+### 8. Keep it awake with UptimeRobot (optional)
+Render's free service sleeps after 15 idle minutes. A check every 5 minutes prevents that.
+
+1. Sign up at [uptimerobot.com](https://uptimerobot.com). The free plan needs no card.
+2. Add a new monitor of type **HTTP(s)**.
+3. Set the URL to `https://YOUR-APP.onrender.com/health`. Never use the `/mcp/YOUR_TOKEN` URL here.
+4. Keep the 5-minute interval, turn on email alerts and create the monitor.
+5. After a few minutes, check that it shows **Up**.
+
+`/health` answers both `GET` and `HEAD`, since a monitor may use either. A successful check means the server is running. It doesn't test the Drive connection.
+
 ## Free tier limits
-- Render stops the service after 15 idle minutes; the next request takes about a minute. If the first call fails, retry.
+- Without a monitor, Render stops the service after 15 idle minutes and the next request takes about a minute. If the first call fails, retry.
 - Each Render workspace gets 750 free instance hours a month, shared across its free services.
+- Kept awake, one service uses up to 744 hours in a 31-day month. That fits, but leaves almost nothing for another free service in the same workspace. Render may still restart a free service at any time.
 
 ## Troubleshooting
 | Symptom | Check |
@@ -82,4 +94,4 @@ Ask: "Get my project brief." At the end of a session, say: "Commit this session 
 ## Credit and license
 Apache License 2.0. See `LICENSE` and `NOTICE`. If you redistribute or build on this, keep the attribution in `NOTICE`.
 
-To cite: [YOUR NAME], *SUPERCLAUDE*, 2026.
+To cite: everydaynewday, *SUPERCLAUDE*, 2026.
